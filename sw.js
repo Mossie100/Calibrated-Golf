@@ -5,6 +5,7 @@ const PREFIX='calibrated-golf-shell-';
 const APP_ROOT=new URL('./',self.registration.scope);
 const SHELL_KEY=APP_ROOT.href;
 let warmInProgress=false;
+let updateDownload=null;
 function isShell(req,url){
  if(req.method!=='GET'||url.origin!==APP_ROOT.origin)return false;
  const path=url.pathname.toLowerCase();
@@ -35,8 +36,9 @@ async function findStoredShell(){
  }
  return null;
 }
-async function storeShell(response){
+async function storeShell(response,build=''){
  const safe=await safeShellResponse(response);if(!safe)return;
+ if(build)safe.headers.set('X-CG-App-Build',build);
  const cache=await caches.open(SHELL_CACHE);await cache.put(SHELL_KEY,safe);
  // Leave legacy caches intact during recovery. Only this worker's own
  // shell entry is replaced; unrelated caches and user storage are untouched.
@@ -49,7 +51,7 @@ self.addEventListener('install',event=>event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate',event=>event.waitUntil((async()=>{
  // Migrate the existing offline HTML without downloading it again and without
  // touching localStorage, IndexedDB, saved rounds, settings or sign-in data.
- try{const stored=await findStoredShell();if(stored)await storeShell(stored);}catch(_){}
+ try{const own=await caches.open(SHELL_CACHE),existing=await own.match(SHELL_KEY,{ignoreSearch:true});if(!isValidHtml(existing)){const stored=await findStoredShell();if(stored)await storeShell(stored);}}catch(_){}
  await self.clients.claim();
 })()));
 self.addEventListener('fetch',event=>{
@@ -59,11 +61,23 @@ self.addEventListener('fetch',event=>{
  if(!isShell(req,url))return;
  const forced=['cg_build','cg_cb','cg_recovered'].some(k=>url.searchParams.has(k));
  event.respondWith((async()=>{
-  if(!forced){const cached=await findStoredShell();if(cached)return cached;}
+  const requestedBuild=url.searchParams.get('cg_build')||'';
+  if(forced&&req.mode==='navigate'&&updateDownload?.url===url.href){
+   const pending=updateDownload;updateDownload=null;
+   try{await pending.ready;const cached=await findStoredShell();if(cached)return cached;}catch(_){}
+  }
+  if(!forced||(req.mode==='navigate'&&requestedBuild&&!url.searchParams.has('cg_recovered'))){
+   const cached=await findStoredShell();
+   if(cached&&(!forced||cached.headers.get('X-CG-App-Build')===requestedBuild))return cached;
+  }
   try{
    const response=await boundedNetwork(req);
    const safe=await safeShellResponse(response);
-   if(safe){event.waitUntil(storeShell(safe.clone()).catch(()=>{}));return safe;}
+   if(safe){
+    const saving=storeShell(safe.clone(),requestedBuild);
+    if(forced&&requestedBuild&&req.mode!=='navigate')updateDownload={url:url.href,ready:saving};
+    event.waitUntil(saving.catch(()=>{}));return safe;
+   }
    return await findStoredShell()||response;
   }catch(_){return await findStoredShell()||new Response('Offline: Calibrated Golf is not yet cached. Please connect to the internet and reopen the app.',{status:503,headers:{'Content-Type':'text/plain; charset=utf-8'}});}
  })());
